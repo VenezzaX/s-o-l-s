@@ -28,7 +28,8 @@ local BG_URL = "https://github.com/MizunoSync/WASOR/blob/main/WASOR_Assets/carbo
 local GITHUB_RAW_URL = ""
 local AUTOEXEC_ENABLED = true
 
--- Evita dois loops antigos rodando ao mesmo tempo após um rejoin
+local MAX_SAFE_INT = 9007199254740991 -- 2^53 - 1 (evita integer limit / overflow)
+
 local globalEnv = (type(getgenv) == "function" and getgenv()) or _G
 local runToken = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
 globalEnv.BIOMEHOP_RUN_TOKEN = runToken
@@ -45,10 +46,23 @@ local function isFiniteNumber(n: any): boolean
     return type(n) == "number" and n == n and n > -math.huge and n < math.huge
 end
 
+local function clampSafeInt(n: number, minVal: number?, maxVal: number?): number
+    if not isFiniteNumber(n) then
+        return minVal or 0
+    end
+    local lo = minVal or -MAX_SAFE_INT
+    local hi = maxVal or MAX_SAFE_INT
+    local clamped = math.clamp(n, lo, hi)
+    if clamped >= 0 then
+        return math.floor(clamped)
+    end
+    return math.ceil(clamped)
+end
+
 local function toSafeNumber(v: any, fallback: number?): number?
     local num = tonumber(v)
     if type(num) == "number" and isFiniteNumber(num) then
-        return num
+        return math.clamp(num, -MAX_SAFE_INT, MAX_SAFE_INT)
     end
     return fallback
 end
@@ -103,7 +117,7 @@ end
 
 local function formatDuration(seconds: any): string
     local raw = toSafeNumber(seconds, 0) or 0
-    local sec = math.max(0, math.floor(raw))
+    local sec = clampSafeInt(raw, 0, MAX_SAFE_INT)
     local h = math.floor(sec / 3600)
     local m = math.floor((sec % 3600) / 60)
     local s = sec % 60
@@ -116,12 +130,15 @@ end
 local function formatMoney(n: any): string
     local raw = toSafeNumber(n, 0) or 0
     local ok, formatted = pcall(function()
-        local num = math.floor(raw)
+        local num = clampSafeInt(raw, -MAX_SAFE_INT, MAX_SAFE_INT)
         local sign = num < 0 and "-" or ""
-        local s = tostring(math.abs(num))
-        while true do
+        local absNum = math.abs(num)
+        local s = ("%.0f"):format(absNum)
+        local iterations = 0
+        while iterations < 10 do
+            iterations += 1
             local k
-            s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+            s, k = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
             if k == 0 then
                 break
             end
@@ -136,7 +153,7 @@ local function parseFormattedNumber(raw: any): number?
         if not isFiniteNumber(raw) then
             return nil
         end
-        return math.floor(raw)
+        return clampSafeInt(raw, 0, MAX_SAFE_INT)
     end
     if type(raw) ~= "string" then
         return nil
@@ -144,7 +161,7 @@ local function parseFormattedNumber(raw: any): number?
 
     local ok, parsed = pcall(function()
         local s = cleanText(raw):upper()
-        if s == "" then
+        if s == "" or #s > 32 then
             return nil
         end
 
@@ -161,18 +178,27 @@ local function parseFormattedNumber(raw: any): number?
         elseif s:match("T$") then
             mult = 1e12
             s = s:gsub("T$", "")
+        elseif s:match("QD$") or s:match("QA$") then
+            mult = 1e15
+            s = s:gsub("Q[DA]$", "")
         end
 
         s = s:gsub("[%$€£¥%s,]", "")
-        local num = toSafeNumber(s, nil)
-        if not num then
+        if s == "" or not s:match("^[%+%-]?%d+%.?%d*$") then
             return nil
         end
+
+        local num = tonumber(s)
+        if type(num) ~= "number" or not isFiniteNumber(num) then
+            return nil
+        end
+
         local total = num * mult
-        if not isFiniteNumber(total) then
+        if not isFiniteNumber(total) or total < 0 then
             return nil
         end
-        return math.floor(total)
+
+        return clampSafeInt(total, 0, MAX_SAFE_INT)
     end)
 
     return (ok and type(parsed) == "number") and parsed or nil
@@ -525,7 +551,7 @@ end)
 cfg.sel = type(cfg.sel) == "table" and cfg.sel or {}
 cfg.shopSel = type(cfg.shopSel) == "table" and cfg.shopSel or {}
 local minMoneyNum = toSafeNumber(cfg.shopMinMoney, 0) or 0
-cfg.shopMinMoney = math.max(0, math.floor(minMoneyNum))
+cfg.shopMinMoney = clampSafeInt(minMoneyNum, 0, MAX_SAFE_INT)
 cfg.autoShopTp = (cfg.autoShopTp == true)
 cfg.autoSkip = (cfg.autoSkip ~= false)
 cfg.visited = type(cfg.visited) == "table" and cfg.visited or {}
@@ -582,7 +608,7 @@ pcall(function()
         if type(decoded) == "table" and type(decoded.startedAt) == "number" and isFiniteNumber(decoded.startedAt) then
             if (os.time() - decoded.startedAt) < 43200 then
                 session.startedAt = decoded.startedAt
-                session.hops = toSafeNumber(decoded.hops, 0) or 0
+                session.hops = clampSafeInt(toSafeNumber(decoded.hops, 0) or 0, 0, MAX_SAFE_INT)
                 session.messageId = type(decoded.messageId) == "string" and decoded.messageId or ""
                 session.webhookUrl = type(decoded.webhookUrl) == "string" and decoded.webhookUrl or ""
                 session.lastJobId = type(decoded.lastJobId) == "string" and decoded.lastJobId or ""
@@ -813,10 +839,10 @@ local function getPlayerMoney(): number
         local attrs = lp:GetAttributes()
         if type(attrs) == "table" then
             for k, v in pairs(attrs) do
-                if type(k) == "string" and isFiniteNumber(v) then
+                if type(k) == "string" and isFiniteNumber(v) and v >= 0 then
                     local kl = k:lower()
                     if kl:find("coin") or kl:find("cash") or kl:find("money") or kl:find("point") then
-                        return math.floor(v), "attr:" .. k
+                        return clampSafeInt(v, 0, MAX_SAFE_INT), "attr:" .. k
                     end
                 end
             end
@@ -827,10 +853,10 @@ local function getPlayerMoney(): number
             for _, child in ipairs(ls:GetChildren()) do
                 if child:IsA("IntValue") or child:IsA("NumberValue") then
                     local val = toSafeNumber(child.Value, nil)
-                    if val then
+                    if val and val >= 0 then
                         local nl = child.Name:lower()
                         if nl:find("coin") or nl:find("cash") or nl:find("money") or nl:find("point") then
-                            return math.floor(val), "leaderstats:" .. child.Name
+                            return clampSafeInt(val, 0, MAX_SAFE_INT), "leaderstats:" .. child.Name
                         end
                     end
                 end
@@ -842,14 +868,14 @@ local function getPlayerMoney(): number
             for _, obj in ipairs(pg:GetDescendants()) do
                 if obj:IsA("TextLabel") and obj.Visible then
                     local txt = safeGetText(obj)
-                    if txt ~= "" and #txt <= 20 then
+                    if txt ~= "" and #txt <= 22 then
                         local parentName = (obj.Parent and obj.Parent.Name) or ""
                         local nl = (obj.Name .. " " .. parentName):lower()
-                        if nl:find("coin") or nl:find("money") or nl:find("cash") or txt:match("^%$?[%d,]+$") then
+                        if nl:find("coin") or nl:find("money") or nl:find("cash") or txt:match("^%$[%d,]+$") then
                             if txt:find(",", 1, true) or nl:find("coin") or nl:find("money") or nl:find("cash") then
                                 local parsed = parseFormattedNumber(txt)
                                 if parsed and isFiniteNumber(parsed) and parsed >= 0 then
-                                    return parsed, "ui:" .. obj.Name
+                                    return clampSafeInt(parsed, 0, MAX_SAFE_INT), "ui:" .. obj.Name
                                 end
                             end
                         end
@@ -862,7 +888,7 @@ local function getPlayerMoney(): number
     end)
 
     if ok and isFiniteNumber(foundValue) and type(foundSource) == "string" then
-        lastMoney = math.floor(foundValue)
+        lastMoney = clampSafeInt(foundValue, 0, MAX_SAFE_INT)
         lastMoneySource = foundSource
     end
 
@@ -904,8 +930,8 @@ local function buildSessionEmbedPayload()
         local st = session.biomeStats[k]
         local name = DISPLAY_BIOME[k] or k
         local firstTime = formatDuration(st.firstElapsed or 0)
-        local firstHops = toSafeNumber(st.firstHops, 0) or 0
-        local countVal = toSafeNumber(st.count, 1) or 1
+        local firstHops = clampSafeInt(toSafeNumber(st.firstHops, 0) or 0, 0, MAX_SAFE_INT)
+        local countVal = clampSafeInt(toSafeNumber(st.count, 1) or 1, 0, MAX_SAFE_INT)
         biomeLines[#biomeLines + 1] = ("• **%s**: `%dx` (1st at `%s` • `%d` hops)"):format(
             name, countVal, firstTime, firstHops
         )
@@ -928,10 +954,10 @@ local function buildSessionEmbedPayload()
         local st = session.shopStats[k]
         local label = st.label or k
         local firstTime = formatDuration(st.firstElapsed or 0)
-        local firstHops = toSafeNumber(st.firstHops, 0) or 0
+        local firstHops = clampSafeInt(toSafeNumber(st.firstHops, 0) or 0, 0, MAX_SAFE_INT)
         local lastTime = formatDuration(st.lastElapsed or st.firstElapsed or 0)
-        local lastHops = toSafeNumber(st.lastHops, firstHops) or firstHops
-        local countVal = toSafeNumber(st.count, 1) or 1
+        local lastHops = clampSafeInt(toSafeNumber(st.lastHops, firstHops) or firstHops, 0, MAX_SAFE_INT)
+        local countVal = clampSafeInt(toSafeNumber(st.count, 1) or 1, 0, MAX_SAFE_INT)
         shopLines[#shopLines + 1] = ("• **%s**: `%dx` (1st: `%s` / `%d` hops • Last: `%s` / `%d` hops)"):format(
             label, countVal, firstTime, firstHops, lastTime, lastHops
         )
@@ -954,8 +980,8 @@ local function buildSessionEmbedPayload()
         local st = session.showStats[k]
         local label = st.label or k
         local firstTime = formatDuration(st.firstElapsed or 0)
-        local firstHops = toSafeNumber(st.firstHops, 0) or 0
-        local countVal = toSafeNumber(st.count, 1) or 1
+        local firstHops = clampSafeInt(toSafeNumber(st.firstHops, 0) or 0, 0, MAX_SAFE_INT)
+        local countVal = clampSafeInt(toSafeNumber(st.count, 1) or 1, 0, MAX_SAFE_INT)
         showLines[#showLines + 1] = ("• **%s**: `%dx` (1st at `%s` • `%d` hops)"):format(
             label, countVal, firstTime, firstHops
         )
@@ -986,7 +1012,7 @@ local function buildSessionEmbedPayload()
                 color = 4776074,
                 fields = {
                     { name = "Session Time", value = ("`%s`"):format(formatDuration(elapsed)), inline = true },
-                    { name = "Server Hops", value = ("`%d`"):format(session.hops), inline = true },
+                    { name = "Server Hops", value = ("`%d`"):format(clampSafeInt(session.hops, 0, MAX_SAFE_INT)), inline = true },
                     { name = "Current Biome", value = ("**%s**"):format(biomeLabel), inline = true },
                     { name = "Active Show", value = showLabel, inline = true },
                     { name = "Active Shops", value = shopCurrentLabel, inline = true },
@@ -1148,7 +1174,7 @@ local function sendDiscordWebhook(title: string, description: string, colorInt: 
                     { name = "Biome", value = biomeLabel, inline = true },
                     { name = "Ado Show", value = showLabel, inline = true },
                     { name = "Money", value = ("`%s`"):format(formatMoney(getPlayerMoney())), inline = true },
-                    { name = "Time / Hops", value = ("`%s` • `%d` hops"):format(formatDuration(elapsed), session.hops), inline = true },
+                    { name = "Time / Hops", value = ("`%s` • `%d` hops"):format(formatDuration(elapsed), clampSafeInt(session.hops, 0, MAX_SAFE_INT)), inline = true },
                     { name = "Job ID", value = ("`%s`"):format(game.JobId), inline = false },
                     {
                         name = "Join Script",
@@ -1333,7 +1359,7 @@ local function recordBiomeInSession(biomeKey: string): boolean
             lastHops = session.hops
         }
     else
-        entry.count = (toSafeNumber(entry.count, 0) or 0) + 1
+        entry.count = clampSafeInt((toSafeNumber(entry.count, 0) or 0) + 1, 0, MAX_SAFE_INT)
         entry.lastElapsed = elapsed
         entry.lastHops = session.hops
     end
@@ -1361,7 +1387,7 @@ local function recordShopInSession(shopKey: string, shopLabel: string): boolean
         }
     else
         entry.label = shopLabel
-        entry.count = (toSafeNumber(entry.count, 0) or 0) + 1
+        entry.count = clampSafeInt((toSafeNumber(entry.count, 0) or 0) + 1, 0, MAX_SAFE_INT)
         entry.lastElapsed = elapsed
         entry.lastHops = session.hops
     end
@@ -1391,7 +1417,7 @@ local function recordShowInSession(showName: string): boolean
         }
     else
         entry.label = label
-        entry.count = (toSafeNumber(entry.count, 0) or 0) + 1
+        entry.count = clampSafeInt((toSafeNumber(entry.count, 0) or 0) + 1, 0, MAX_SAFE_INT)
         entry.lastElapsed = elapsed
         entry.lastHops = session.hops
     end
@@ -1401,10 +1427,10 @@ local function recordShowInSession(showName: string): boolean
 end
 
 local function canAffordWithLimit(price: number)
-    local cost = math.max(0, toSafeNumber(price, 0) or 0)
+    local cost = clampSafeInt(toSafeNumber(price, 0) or 0, 0, MAX_SAFE_INT)
     local cur = getPlayerMoney()
     local after = cur - cost
-    local floorVal = math.max(0, toSafeNumber(cfg.shopMinMoney, 0) or 0)
+    local floorVal = clampSafeInt(toSafeNumber(cfg.shopMinMoney, 0) or 0, 0, MAX_SAFE_INT)
     return (cur >= cost and after >= floorVal), cur, after, floorVal
 end
 
@@ -2663,7 +2689,7 @@ local function renderListView()
             Size = UDim2.new(1, -72, 0, 26),
             BackgroundColor3 = UI_COLORS.bg,
             BackgroundTransparency = 0.05,
-            Text = tostring(cfg.shopMinMoney),
+            Text = ("%.0f"):format(cfg.shopMinMoney),
             PlaceholderText = "Min money to keep after buy (e.g. 50000)",
             PlaceholderColor3 = UI_COLORS.muted,
             TextColor3 = UI_COLORS.accent,
@@ -2707,13 +2733,13 @@ local function renderListView()
         local function applyMoneyLimit()
             local parsed = parseFormattedNumber(limitInput.Text)
             if parsed and isFiniteNumber(parsed) then
-                cfg.shopMinMoney = math.max(0, math.floor(parsed))
-                limitInput.Text = tostring(cfg.shopMinMoney)
+                cfg.shopMinMoney = clampSafeInt(parsed, 0, MAX_SAFE_INT)
+                limitInput.Text = ("%.0f"):format(cfg.shopMinMoney)
                 save()
                 updateStatus("Money limit set to " .. formatMoney(cfg.shopMinMoney), UI_COLORS.green, UI_COLORS.green)
             else
-                limitInput.Text = tostring(cfg.shopMinMoney)
-                updateStatus("Invalid number for money limit", UI_COLORS.red, UI_COLORS.red)
+                limitInput.Text = ("%.0f"):format(cfg.shopMinMoney)
+                updateStatus("Invalid or out-of-range number for money limit", UI_COLORS.red, UI_COLORS.red)
             end
             renderListView()
         end
@@ -3051,7 +3077,7 @@ local function renderListView()
 
         makeSettingAction(
             "Reset session stats (new message)",
-            ("%d HOPS"):format(session.hops),
+            ("%d HOPS"):format(clampSafeInt(session.hops, 0, MAX_SAFE_INT)),
             UI_COLORS.subAccent,
             function()
                 resetSessionStats()
@@ -3496,9 +3522,9 @@ end))
 -- MAIN LOOP (LIVE UI REFRESH + SHOW LOCK + SAFE MONEY)
 -- =========================================================
 
-local prevHops = toSafeNumber(session.hops, 0) or 0
+local prevHops = clampSafeInt(toSafeNumber(session.hops, 0) or 0, 0, MAX_SAFE_INT)
 if session.lastJobId ~= "" and session.lastJobId ~= game.JobId then
-    session.hops = prevHops + 1
+    session.hops = clampSafeInt(prevHops + 1, 0, MAX_SAFE_INT)
 end
 session.lastJobId = game.JobId
 saveSession()
